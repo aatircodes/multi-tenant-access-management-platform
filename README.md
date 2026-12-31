@@ -63,13 +63,13 @@ For the reasoning behind the key architectural and product decisions in this pro
 
 **Live demo:**
 - Frontend: https://tenant-platform-frontend-one.vercel.app
-- Backend health check: https://tenant-platform-backend.onrender.com/actuator/health
+- Backend health check: https://tenant-platform-backend-sg.onrender.com/actuator/health
 
 There's no open registration for individual users by design — the platform is invitation-only
 once an organization exists. To try it, register a new organization from the frontend; that
-creates an Admin account for you and takes about thirty seconds. The backend runs on Render's
-free tier, so the first request after a period of inactivity can take 30–60 seconds to respond
-while the instance spins back up. Subsequent requests are fast.
+creates an Admin account for you. The backend runs on Render's free tier, so the first request
+after a period of inactivity may take several minutes to respond while the instance spins back
+up. Subsequent requests avoid this startup overhead.
 
 ---
 
@@ -80,10 +80,10 @@ while the instance spins back up. Subsequent requests are fast.
 | Language | Java 21 |
 | Framework | Spring Boot 3.4.5 |
 | Security | Spring Security, JWT (HS384), BCrypt |
-| Persistence | Spring Data JPA, Hibernate, MySQL |
-| Rate Limiting | Redis, atomic Lua script, token bucket algorithm |
+| Persistence | Spring Data JPA, Hibernate, MySQL (local), TiDB Cloud (production) |
+| Rate Limiting | Redis-compatible Valkey, atomic Lua script, token bucket algorithm |
 | Frontend | React (Vite), Axios |
-| Infrastructure | Docker, Docker Compose, Render, Aiven (MySQL + Valkey), Vercel |
+| Infrastructure | Docker, Docker Compose, Render, TiDB Cloud, Render Key Value, Vercel |
 | Testing | JUnit 5, Spring Boot Test, MockMvc |
 
 ---
@@ -230,9 +230,9 @@ cost quota.
 | invitations | Token-based invite flow with a 48-hour expiry and single-use enforcement |
 | audit_logs | Immutable, append-only change history |
 
-Rate-limit state is not persisted in MySQL. Token counts and refill timestamps live entirely in
-Redis, since that data is ephemeral by nature — if Redis restarts, every organization simply
-starts with a full bucket again.
+Rate-limit state is not persisted in the relational database. Token counts and refill timestamps
+live entirely in Redis (Valkey in production), since that data is ephemeral by nature — if the
+cache restarts, every organization simply starts with a full bucket again.
 
 ---
 
@@ -283,10 +283,11 @@ backend's default port.
 | Variable | Purpose | Where it's used |
 |---|---|---|
 | `SPRING_PROFILES_ACTIVE` | Selects `prod` config over local defaults | Backend |
-| `SPRING_DATASOURCE_URL` | MySQL connection string (with `sslMode=REQUIRED` in prod) | Backend |
-| `SPRING_DATASOURCE_USERNAME` / `_PASSWORD` | MySQL credentials | Backend |
-| `SPRING_DATA_REDIS_HOST` / `_PORT` | Redis/Valkey connection details | Backend |
-| `SPRING_DATA_REDIS_SSL_ENABLED` | Enforces TLS on the Redis connection in prod | Backend |
+| `DB_HOST` | TiDB Cloud database endpoint | Backend |
+| `DB_PORT` | Database connection port (4000 in production) | Backend |
+| `DB_NAME` | Application database name | Backend |
+| `DB_USERNAME` / `DB_PASSWORD` | Database-scoped application credentials | Backend |
+| `REDIS_URL` | Internal Redis-compatible connection URL for Render Key Value | Backend |
 | `JWT_SECRET` | Signing key for issued JWTs | Backend |
 | `VITE_API_URL` | Base URL the frontend calls; falls back to `localhost:8080/api` | Frontend |
 
@@ -371,19 +372,24 @@ what surfaced most of the edge cases the suite now protects. The full methodolog
 ## Deployment
 
 The backend is containerized with a multi-stage Dockerfile (Maven/JDK build stage, then a slim
-JRE runtime stage) and deployed as three independently hosted services, reflecting how a stateless
-application tier and its stateful dependencies are typically separated in production:
+JRE runtime stage) and deployed across four independently hosted services, reflecting how a
+stateless application tier and its stateful dependencies are typically separated in production:
 
-- **Backend** — Render, running the Docker image
-- **Database and cache** — Aiven, providing managed MySQL and Valkey (Redis-protocol-compatible)
+- **Backend** — Render (Singapore), running the Docker image
+- **Database** — TiDB Cloud Starter (AWS Singapore), providing managed MySQL-compatible persistence
+- **Cache** — Render Key Value (Singapore), running Redis-compatible Valkey
 - **Frontend** — Vercel, serving the Vite build as a static site
 
 A `prod` Spring profile overrides the local datasource, Redis, and JWT configuration with
-environment-variable-driven values, with TLS enforced on both the JDBC connection and the Redis
-client to match Aiven's default policy. `spring-boot-starter-actuator` exposes `/actuator/health`,
-reporting live connectivity to both MySQL and Redis rather than just JVM liveness. The Render
-instance runs on a free tier and can scale to zero after a period of inactivity — a trade-off
-accepted deliberately over paying for an always-on instance.
+environment-variable-driven values. The JDBC connection uses `sslMode=VERIFY_IDENTITY` to
+verify the database server's certificate and hostname, with a dedicated database-scoped
+application user. The backend connects to Valkey through Render's internal network using
+`REDIS_URL`, with external cache access disabled.
+
+`spring-boot-starter-actuator` exposes `/actuator/health`, monitoring database and cache
+connectivity rather than just JVM liveness. The Render backend runs on a free tier and can
+scale to zero after a period of inactivity — a trade-off accepted deliberately over paying
+for an always-on instance.
 
 One deployment issue is worth noting since it wasn't a code problem at all: Render's GitHub
 auto-deploy silently stopped firing on pushes after a GitHub App reconnection, with no error
@@ -393,14 +399,19 @@ always an application-layer bug.
 
 A second infrastructure issue surfaced after initial deployment: production requests were taking
 15–30 seconds each, well beyond what free-tier cold starts alone would explain. The cause was a
-region mismatch — the Render backend was deployed in Oregon (US West), while the Aiven MySQL and
-Redis instances had been provisioned in Asia, so every database and cache call was crossing a full
-transcontinental round trip on top of the query itself. The fix was migrating both to Aiven
-services provisioned in North America, matching Render's region; per-request latency dropped from
-15–30 seconds to the low tens of milliseconds once both sides of the stack were region-aligned.
-Aiven's free tier only exposes a broad geographic choice at provisioning time, not a specific
-region matched to your compute provider, so this is the kind of default that has to be checked
-explicitly rather than assumed correct.
+region mismatch between the backend and its database and cache dependencies, introducing
+transcontinental network latency into application requests.
+
+The infrastructure was subsequently migrated to a region-aligned Singapore deployment in
+December 2026, with Render hosting the backend and Valkey instance, and TiDB Cloud providing
+MySQL-compatible persistence. This reduces cross-region network overhead while preserving the
+existing application architecture and business logic. A fresh database schema was initialized,
+with historical demonstration data intentionally not restored.
+
+During the migration, container builds also encountered HTTP 429 rate-limit errors from Maven
+Central. This was resolved by introducing a Google-hosted Maven Central mirror through
+`backend/settings.xml`, used during both dependency resolution and application packaging in
+the Docker build.
 
 ---
 
@@ -419,8 +430,14 @@ worth being explicit about where that line sits rather than leaving it implicit:
   the filtered view until that page is fetched.
 - **No CI pipeline.** Tests run locally via `./mvnw test`; there's no automated pipeline gating
   merges yet.
-- **Free-tier cold starts.** The live backend can take 30–60 seconds to respond after a period of
-  inactivity, as noted above.
+- **Free-tier cold starts.** The live backend may take several minutes to respond after a period
+  of inactivity, as noted above.
+- **Ephemeral cache storage.** The hosted Valkey instance does not persist rate-limit state
+  across restarts. Restarting the cache resets organization token buckets without affecting
+  relational application data.
+- **Cloud database validation.** The integration suite runs against local MySQL and Redis.
+  Basic application functionality has been verified following the TiDB Cloud migration, but
+  the full regression suite has not yet been rerun against the hosted infrastructure.
 - **Single-server assumption for local development.** The Redis-backed rate limiter is built to
   handle multiple application instances correctly, but local development runs a single instance —
   the multi-instance case is exercised by design, not by an actual load-balanced deployment.
