@@ -16,12 +16,7 @@ spring:
       mode: always
   data:
     redis:
-      host: ${REDIS_HOST}
-      port: ${REDIS_PORT}
-      username: ${REDIS_USERNAME:default}
-      password: ${REDIS_PASSWORD}
-      ssl:
-        enabled: true
+      url: ${REDIS_URL}
 
 server:
   port: ${PORT:8080}
